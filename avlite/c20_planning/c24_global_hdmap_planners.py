@@ -104,10 +104,7 @@ class HDMapGlobalPlanner(GlobalPlannerStrategy):
         log.debug(f"Filtered Path:  {start_lane.uid} to {goal_lane.uid}: {path2}")
 
        
-        # Issue #64, Hole D: keep the start/goal metadata set by
-        # set_start_goal(). A bare GlobalPlan() resets goal_point to
-        # (0.0, 0.0), so GoalArrivalMonitor watches the map origin
-        # instead of the real goal and never fires StopExecAtGoalTask.
+        # A fresh GlobalPlan() zeroes goal_point, and GoalArrivalMonitor watches that field.
         self.global_plan = GlobalPlan(start_point=self.start_point, goal_point=self.goal_point)
         boundary_margin = PlanningSettings.c20_boundary_margin
 
@@ -182,21 +179,9 @@ class HDMapGlobalPlanner(GlobalPlannerStrategy):
                         self.global_plan.lane_left_boundary_d.append(lane_left)
                         self.global_plan.lane_right_boundary_d.append(lane_right)
        
-        # Smooth first: smoothen_path_savgol() drops points closer than
-        # min_spacing (0.5 m) together with their velocity entries, so a
-        # profile built before smoothing can lose its terminal 0 m/s entry
-        # (issue #64: the shipped plan's ReferenceSpeed ended at 0.526 m/s
-        # and the car kept creeping past the goal).
-        # self.global_plan = remove_dublicate_points(self.global_plan)
+        # Thinning drops waypoints, so the stop profile has to be built on the path that remains.
         self.global_plan = smoothen_path_savgol(self.global_plan, min_spacing=0.5, window_length=7, polyorder=3)
 
-        # Velocity profile, built on the FINAL (smoothed) waypoint list by
-        # arc length — not by waypoint count, whose spacing smoothing makes
-        # irregular. Ramps cover wp_to_full_velocity * min_spacing
-        # (20 * 0.5 = 10 m), preserving the original 20-waypoint ramp
-        # intent in distance terms; short plans taper too instead of
-        # cruising at max_velocity all the way to the goal, and the last
-        # entry is exactly 0 m/s so Stanley commands a standstill.
         min_v = PlanningSettings.c20_min_ramp_start_velocity
         self.global_plan.velocity = velocity_profile_by_arclength(
             self.global_plan.path,
@@ -283,39 +268,8 @@ def chop_path_from_two_sides(path, lane_id, s_idx,g_idx):
     path = path if int(lane_id) < 0 else path[::-1]
     return path
 
-def remove_dublicate_points(plan: GlobalPlan):
-    """
-    removes duplicate points from the global plan path.
-    """
-    # Build lists of indices to keep (avoiding deletion issues)
-    indices_to_keep = []
-    for i in range(1,len(plan.path)):
-        # if points are reasonably different, but not too fa
-        if not np.array_equal(plan.path[i], plan.path[i-1]):
-            indices_to_keep.append(i)
-        else:
-            log.warning(f"Removed duplicate point {plan.path[i]} from global plan path.")
-    
-    plan.path = [plan.path[i] for i in indices_to_keep]
-    plan.velocity = [plan.velocity[i] for i in indices_to_keep]
-    plan.left_boundary_d = [plan.left_boundary_d[i] for i in indices_to_keep]
-    plan.right_boundary_d = [plan.right_boundary_d[i] for i in indices_to_keep]
-    
-    return plan
-from scipy.signal import savgol_filter
-import numpy as np
-
 def velocity_profile_by_arclength(path, max_velocity, min_v, ramp_m=10.0):
-    """Velocity profile over a path, by arc length (issue #64).
-
-    Ramps linearly from ``min_v`` to ``max_velocity`` over the first
-    ``ramp_m`` metres, cruises at ``max_velocity``, then ramps back to
-    exactly 0 m/s over the last ``ramp_m`` metres. If the path is shorter
-    than ``2 * ramp_m`` the ramps meet at the midpoint (triangular
-    profile, peak below ``max_velocity``) — a short plan never cruises
-    at full speed into the goal. The last entry is always exactly 0.0,
-    so the controller commands a standstill at the goal.
-    """
+    """Speed by distance. Waypoint spacing is uneven after smoothing, and a short path must still stop."""
     n = len(path)
     if n == 0:
         return []
@@ -349,18 +303,13 @@ def smoothen_path_savgol(plan: GlobalPlan, min_spacing=0.5, window_length=7, pol
         return plan
 
     cleaned_path = [plan.path[0]]
-    # The velocity profile is built AFTER smoothing (issue #64), so the
-    # plan may legitimately arrive here without one yet. Thin velocity
-    # entries only when a profile is present.
+    # The profile is filled in after this pass, so it may be empty or a different length.
     has_velocity = len(plan.velocity) == len(plan.path)
     cleaned_velocity = [plan.velocity[0]] if has_velocity else []
     cleaned_left_d = [plan.left_boundary_d[0]]
     cleaned_right_d = [plan.right_boundary_d[0]]
     for i in range(1, len(plan.path)):
-        # Always keep the terminal point: it is the goal. Without this,
-        # a dense tail (points closer than min_spacing) drops the final
-        # waypoint — and with it the goal position and the terminal
-        # velocity entry — so the car never reaches a standstill there.
+        # A dense tail is closer than min_spacing; still keep the goal waypoint.
         is_last = i == len(plan.path) - 1
         if is_last or np.linalg.norm(np.array(plan.path[i]) - np.array(cleaned_path[-1])) > min_spacing:
             cleaned_path.append(plan.path[i])
