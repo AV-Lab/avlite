@@ -104,7 +104,8 @@ class HDMapGlobalPlanner(GlobalPlannerStrategy):
         log.debug(f"Filtered Path:  {start_lane.uid} to {goal_lane.uid}: {path2}")
 
        
-        self.global_plan = GlobalPlan()
+        # A fresh GlobalPlan() zeroes goal_point, and GoalArrivalMonitor watches that field.
+        self.global_plan = GlobalPlan(start_point=self.start_point, goal_point=self.goal_point)
         boundary_margin = PlanningSettings.c20_boundary_margin
 
         # Populating global_plan path
@@ -178,20 +179,16 @@ class HDMapGlobalPlanner(GlobalPlannerStrategy):
                         self.global_plan.lane_left_boundary_d.append(lane_left)
                         self.global_plan.lane_right_boundary_d.append(lane_right)
        
-        # setting velocity: ramp from min creep speed to max, cruise, then decel to zero at goal
-        n = len(self.global_plan.path)
-        min_v = PlanningSettings.c20_min_ramp_start_velocity
-        if n < self.wp_to_full_velocity * 2:
-            self.global_plan.velocity = [self.max_velocity] * n
-        else:
-            self.global_plan.velocity = (
-                list(np.linspace(min_v, self.max_velocity, self.wp_to_full_velocity))
-                + [self.max_velocity] * (n - 2 * self.wp_to_full_velocity)
-                + list(np.linspace(self.max_velocity, 0, self.wp_to_full_velocity))
-            )
-
-        # self.global_plan = remove_dublicate_points(self.global_plan)
+        # Thinning drops waypoints, so the stop profile has to be built on the path that remains.
         self.global_plan = smoothen_path_savgol(self.global_plan, min_spacing=0.5, window_length=7, polyorder=3)
+
+        min_v = PlanningSettings.c20_min_ramp_start_velocity
+        self.global_plan.velocity = velocity_profile_by_arclength(
+            self.global_plan.path,
+            self.max_velocity,
+            min_v,
+            ramp_m=self.wp_to_full_velocity * 0.5,
+        )
         
         self.global_plan.lane_path = [self.hdmap.lane_by_uid[lane_uid] for lane_uid in path2]
         self.global_plan.trajectory = TrajectoryTracker(path=self.global_plan.path, velocity=self.global_plan.velocity)
@@ -271,27 +268,32 @@ def chop_path_from_two_sides(path, lane_id, s_idx,g_idx):
     path = path if int(lane_id) < 0 else path[::-1]
     return path
 
-def remove_dublicate_points(plan: GlobalPlan):
-    """
-    removes duplicate points from the global plan path.
-    """
-    # Build lists of indices to keep (avoiding deletion issues)
-    indices_to_keep = []
-    for i in range(1,len(plan.path)):
-        # if points are reasonably different, but not too fa
-        if not np.array_equal(plan.path[i], plan.path[i-1]):
-            indices_to_keep.append(i)
+def velocity_profile_by_arclength(path, max_velocity, min_v, ramp_m=10.0):
+    """Speed by distance. Waypoint spacing is uneven after smoothing, and a short path must still stop."""
+    n = len(path)
+    if n == 0:
+        return []
+    if n == 1:
+        return [0.0]
+    pts = np.asarray(path, dtype=float)
+    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    total = float(s[-1])
+    if total <= 0.0:
+        return [0.0] * n
+    ramp = min(float(ramp_m), total / 2.0)
+    velocity = []
+    for dist in s:
+        if dist < ramp:
+            v = min_v + (max_velocity - min_v) * (dist / ramp)
+        elif dist > total - ramp:
+            v = max_velocity * (total - dist) / ramp
         else:
-            log.warning(f"Removed duplicate point {plan.path[i]} from global plan path.")
-    
-    plan.path = [plan.path[i] for i in indices_to_keep]
-    plan.velocity = [plan.velocity[i] for i in indices_to_keep]
-    plan.left_boundary_d = [plan.left_boundary_d[i] for i in indices_to_keep]
-    plan.right_boundary_d = [plan.right_boundary_d[i] for i in indices_to_keep]
-    
-    return plan
-from scipy.signal import savgol_filter
-import numpy as np
+            v = max_velocity
+        velocity.append(float(v))
+    velocity[-1] = 0.0
+    return velocity
+
 
 def smoothen_path_savgol(plan: GlobalPlan, min_spacing=0.5, window_length=7, polyorder=3):
     """
@@ -301,13 +303,18 @@ def smoothen_path_savgol(plan: GlobalPlan, min_spacing=0.5, window_length=7, pol
         return plan
 
     cleaned_path = [plan.path[0]]
-    cleaned_velocity = [plan.velocity[0]]
+    # The profile is filled in after this pass, so it may be empty or a different length.
+    has_velocity = len(plan.velocity) == len(plan.path)
+    cleaned_velocity = [plan.velocity[0]] if has_velocity else []
     cleaned_left_d = [plan.left_boundary_d[0]]
     cleaned_right_d = [plan.right_boundary_d[0]]
     for i in range(1, len(plan.path)):
-        if np.linalg.norm(np.array(plan.path[i]) - np.array(cleaned_path[-1])) > min_spacing:
+        # A dense tail is closer than min_spacing; still keep the goal waypoint.
+        is_last = i == len(plan.path) - 1
+        if is_last or np.linalg.norm(np.array(plan.path[i]) - np.array(cleaned_path[-1])) > min_spacing:
             cleaned_path.append(plan.path[i])
-            cleaned_velocity.append(plan.velocity[i])
+            if has_velocity:
+                cleaned_velocity.append(plan.velocity[i])
             cleaned_left_d.append(plan.left_boundary_d[i])
             cleaned_right_d.append(plan.right_boundary_d[i])
         else:

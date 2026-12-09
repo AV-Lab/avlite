@@ -86,10 +86,19 @@ class GlobalPlan:
         with open(path_to_track, "r") as f:
             data = json.load(f)
             path = [point[:2] for point in data["ReferenceLine"]]
-            velocity = data["ReferenceSpeed"]
-            if velocity and velocity[0] <= 0:
+            velocity = data.get("ReferenceSpeed")
+            if isinstance(velocity, list) and velocity and velocity[0] <= 0:
                 velocity = list(velocity)
                 velocity[0] = PlanningSettings.c20_min_ramp_start_velocity
+            if isinstance(velocity, list) and len(velocity) > 1:
+                velocity = list(velocity)
+                tail = min(20, len(velocity))
+                # A ramp from the tail's first speed can sit above speeds already saved there.
+                ramp = [velocity[-tail] * (1.0 - k / (tail - 1)) for k in range(tail)]
+                velocity[-tail:] = [min(old, new) for old, new in zip(velocity[-tail:], ramp)]
+                velocity[-1] = 0.0
+            elif isinstance(velocity, list) and len(velocity) == 1:
+                velocity[-1] = 0.0
             left_boundary_d=data["LeftBound"]
             right_boundary_d=data["RightBound"]
             trajectory = TrajectoryTracker(path=path, velocity=velocity)
