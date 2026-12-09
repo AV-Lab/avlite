@@ -2126,7 +2126,12 @@ class _PluginRegistryPanel(ttk.Frame):
                             parent=parent,
                         )
 
-        src = plugin_path / f"{name}.yaml"
+        # Registry monorepos store the package under plugin_subdir; root-level
+        # plugins keep <name>.yaml at the clone root.
+        load_dir = PluginPaths.plugin_load_dir(plugin_path)
+        src = load_dir / f"{name}.yaml"
+        if not src.is_file() and load_dir != plugin_path.expanduser().resolve():
+            src = plugin_path / f"{name}.yaml"
         if not src.is_file():
             return
         if not messagebox.askyesno(

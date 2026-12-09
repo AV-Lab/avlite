@@ -209,6 +209,95 @@ def test_install_plugin_supports_monorepo_subdir(monkeypatch, tmp_path):
     assert cp._PluginOperations.list_installed(tmp_path)[0]["has_init"] is True
 
 
+def _profile_yaml(bridge: str) -> str:
+    return yaml.safe_dump({"c40_execution": {"c40_bridge": bridge}})
+
+
+def _accept_recommended_profile(monkeypatch, tmp_path, repo: Path, name: str) -> Path:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setenv("AVLITE_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    cp.ConfigPaths.set_repo_target(False)
+    prompts: list[str] = []
+
+    def askyesno(title, _message, **_kwargs):
+        prompts.append(title)
+        return True
+
+    monkeypatch.setattr(cp.messagebox, "askyesno", askyesno)
+    monkeypatch.setattr(
+        cp._PluginOperations, "register_in_profile", lambda *_args, **_kwargs: None
+    )
+
+    panel = object.__new__(cp._PluginRegistryPanel)
+    panel.window = None
+    panel._host = None
+    panel._private = False
+    cp._PluginRegistryPanel._handle_requirements(panel, name, repo, install_deps=False)
+    assert prompts == ["Add recommended profile?"]
+    dest = Path(cp.profile_file_path(name, for_write=True))
+    assert dest == config_dir / f"{name}.yaml"
+    return dest
+
+
+def _write_registry_sidecar(repo: Path, name: str, plugin_subdir: str | None) -> None:
+    meta = {"name": name}
+    if plugin_subdir is not None:
+        meta["plugin_subdir"] = plugin_subdir
+    (repo / ".avlite-registry.yaml").write_text(
+        yaml.safe_dump(meta, sort_keys=False), encoding="utf-8"
+    )
+
+
+def test_recommended_profile_copied_from_plugin_subdir(monkeypatch, tmp_path):
+    name = "autodrive_roboracer"
+    repo = tmp_path / "repo"
+    package = repo / "plugins" / name
+    package.mkdir(parents=True)
+    _write_registry_sidecar(repo, name, f"plugins/{name}")
+    (package / f"{name}.yaml").write_text(_profile_yaml("FromSubdir"), encoding="utf-8")
+    (repo / f"{name}.yaml").write_text(_profile_yaml("FromRoot"), encoding="utf-8")
+
+    dest = _accept_recommended_profile(monkeypatch, tmp_path, repo, name)
+
+    assert dest.is_file()
+    assert yaml.safe_load(dest.read_text(encoding="utf-8"))["c40_execution"]["c40_bridge"] == (
+        "FromSubdir"
+    )
+
+
+def test_recommended_profile_falls_back_to_repository_root(monkeypatch, tmp_path):
+    name = "autodrive_roboracer"
+    repo = tmp_path / "repo"
+    package = repo / "plugins" / name
+    package.mkdir(parents=True)
+    _write_registry_sidecar(repo, name, f"plugins/{name}")
+    (repo / f"{name}.yaml").write_text(_profile_yaml("FromRoot"), encoding="utf-8")
+
+    dest = _accept_recommended_profile(monkeypatch, tmp_path, repo, name)
+
+    assert dest.is_file()
+    assert yaml.safe_load(dest.read_text(encoding="utf-8"))["c40_execution"]["c40_bridge"] == (
+        "FromRoot"
+    )
+
+
+def test_recommended_profile_uses_repository_root_without_plugin_subdir(monkeypatch, tmp_path):
+    name = "root_plugin"
+    repo = tmp_path / name
+    repo.mkdir()
+    _write_registry_sidecar(repo, name, None)
+    (repo / f"{name}.yaml").write_text(_profile_yaml("FromRoot"), encoding="utf-8")
+
+    dest = _accept_recommended_profile(monkeypatch, tmp_path, repo, name)
+
+    assert dest.is_file()
+    assert yaml.safe_load(dest.read_text(encoding="utf-8"))["c40_execution"]["c40_bridge"] == (
+        "FromRoot"
+    )
+
+
 def test_monorepo_registry_paths_cannot_escape_repository(tmp_path):
     with pytest.raises(ValueError, match="escapes"):
         cp._PluginOperations.plugin_load_path(
