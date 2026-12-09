@@ -213,7 +213,9 @@ def _profile_yaml(bridge: str) -> str:
     return yaml.safe_dump({"c40_execution": {"c40_bridge": bridge}})
 
 
-def _accept_recommended_profile(monkeypatch, tmp_path, repo: Path, name: str) -> Path:
+def _accept_recommended_profile(
+    monkeypatch, tmp_path, repo: Path, name: str, *, offered: bool = True
+) -> Path:
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     monkeypatch.setenv("AVLITE_CONFIG_DIR", str(config_dir))
@@ -235,9 +237,13 @@ def _accept_recommended_profile(monkeypatch, tmp_path, repo: Path, name: str) ->
     panel._host = None
     panel._private = False
     cp._PluginRegistryPanel._handle_requirements(panel, name, repo, install_deps=False)
-    assert prompts == ["Add recommended profile?"]
     dest = Path(cp.profile_file_path(name, for_write=True))
     assert dest == config_dir / f"{name}.yaml"
+    if offered:
+        assert prompts == ["Add recommended profile?"]
+    else:
+        assert prompts == []
+        assert not dest.exists()
     return dest
 
 
@@ -251,11 +257,11 @@ def _write_registry_sidecar(repo: Path, name: str, plugin_subdir: str | None) ->
 
 
 def test_recommended_profile_copied_from_plugin_subdir(monkeypatch, tmp_path):
-    name = "autodrive_roboracer"
+    name = "demo_plugin"
     repo = tmp_path / "repo"
-    package = repo / "plugins" / name
+    package = repo / "pkg" / name
     package.mkdir(parents=True)
-    _write_registry_sidecar(repo, name, f"plugins/{name}")
+    _write_registry_sidecar(repo, name, f"pkg/{name}")
     (package / f"{name}.yaml").write_text(_profile_yaml("FromSubdir"), encoding="utf-8")
     (repo / f"{name}.yaml").write_text(_profile_yaml("FromRoot"), encoding="utf-8")
 
@@ -268,11 +274,11 @@ def test_recommended_profile_copied_from_plugin_subdir(monkeypatch, tmp_path):
 
 
 def test_recommended_profile_falls_back_to_repository_root(monkeypatch, tmp_path):
-    name = "autodrive_roboracer"
+    name = "demo_plugin"
     repo = tmp_path / "repo"
-    package = repo / "plugins" / name
+    package = repo / "pkg" / name
     package.mkdir(parents=True)
-    _write_registry_sidecar(repo, name, f"plugins/{name}")
+    _write_registry_sidecar(repo, name, f"pkg/{name}")
     (repo / f"{name}.yaml").write_text(_profile_yaml("FromRoot"), encoding="utf-8")
 
     dest = _accept_recommended_profile(monkeypatch, tmp_path, repo, name)
@@ -296,6 +302,15 @@ def test_recommended_profile_uses_repository_root_without_plugin_subdir(monkeypa
     assert yaml.safe_load(dest.read_text(encoding="utf-8"))["c40_execution"]["c40_bridge"] == (
         "FromRoot"
     )
+
+
+def test_recommended_profile_missing_is_not_copied(monkeypatch, tmp_path):
+    name = "demo_plugin"
+    repo = tmp_path / "repo"
+    (repo / "pkg" / name).mkdir(parents=True)
+    _write_registry_sidecar(repo, name, f"pkg/{name}")
+
+    _accept_recommended_profile(monkeypatch, tmp_path, repo, name, offered=False)
 
 
 def test_monorepo_registry_paths_cannot_escape_repository(tmp_path):
